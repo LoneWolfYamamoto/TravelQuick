@@ -1,7 +1,7 @@
-// TravelQuick 1.0.0 (SharpPluginLoader 2.0.0, MHW:IB 15.23 = build 421810).
+// TravelQuick 1.1.1 (SharpPluginLoader 2.0.0, MHW:IB 15.23 = build 421810).
 //
-// Shortens the travel scenes of your own hunter: the hub quest departure, fast travel, the wingdrake landing and the
-// walk-in after arriving.
+// Shortens the travel scenes of your own hunter: the hub quest departure, fast travel, the wingdrake landing, the
+// walk-in after arriving, the way back to camp after a faint and the way into and out of the tent.
 //
 // WHAT IT CHANGES (nothing else):
 //   1. The playback speed of ONE animation layer, the master player's body layer [player+0x468]. It asks
@@ -15,6 +15,8 @@
 //             land   (LandSpeed):   Common 309 FAST_TRAVEL_LAND, 314 AREA_START_LAND, 317 FAST_TRAVEL_LAND_TO_EM,
 //                                   319 AREA_START_LAND_NEAR_EM
 //             walk   (WalkSpeed):   Common 313 / Village 78 FIELD_ARRIVE_WALK                     (cActFieldArriveWalk)
+//             faint  (FaintSpeed):  Common 334 RESPAWN_CAT_KART                                   (cActRespawnCatKart)
+//             tent   (TentSpeed):   Common 617 TENT_OUT                                           (cActTentOut)
 //        b) and its current motion is one whose END moves the scene on:
 //             depart: 0x60B0 only. Its end starts the departure delay timer (GoDelay). The lift-off 0x60B1 and the
 //                     flight 0x60B2 stay at x1 (the departure ends with the fade).
@@ -37,16 +39,22 @@
 //             walk:   0x301C. The stage-202 variant walk (act+0x40 = 1) has its own fade-in timer (act+0x44): it stays
 //                     at x1 until that timer has run out (act+0x44 < 0, the game then starts the fade-in) and is sped
 //                     up after that. If the motion ended before the timer ran out, that fade-in would never happen.
-//      Speed per group: 1 (off) to 10, default 10. The action must be running (controller state 2).
+//             faint:  0x10A1 only (thrown off the cart, lying, getting up; 414 frames), and only in the action's last
+//                     state (act+0x30 = 2), which waits for nothing but the end of this motion. The ride before it
+//                     (0x10A0) stays at x1: there the hunter is carried by the cart, a unit of its own that is not sped
+//                     up, and the ride ends when the cart says that it has arrived.
+//             tent:   0x301C from frame 110, the same motion part as in the arrival walk. The action waits for nothing but
+//                     its end; the tent is already unloaded and the hunter already placed when it starts.
+//      Speed per group: 1 (off) to 10, default 10 (faint 5, tent 5). The action must be running (controller state 2).
 //   2. The hold is removed (AnimationLayer.UnlockSpeed) when the motion or the action changes, when another action is
-//      requested (OnPlayerAction, before the game starts it), after MaxSeconds (or 1000 frames) of raised speed within
-//      one action (and no more than 8 holds per action), when the master player or its layer changes, after an error,
+//      requested (OnPlayerAction, before the game starts it), after MaxSeconds (the longer faint motion: 2.5 times
+//      that; or 1000 frames) of raised speed within one action (and no more than 8 holds per action), when the master player or its layer changes, after an error,
 //      and on unload. Then, only if that layer is still the master player's live layer, its speed (layer+0x11C) is set
 //      back to the speed seen before the hold (when it was 0.9-1.1) or to 1 (SharpPluginLoader's UnlockSpeed leaves the
 //      last speed in place, so it has to be set back). A speed hold that another plugin set is never replaced or
 //      removed: when the layer already holds a speed, or ours was replaced or removed, TravelQuick leaves the layer
 //      alone until that travel action ends.
-//   3. ShortTimers: seven float fields of the game's player parameter object rPlayerParam (its pointer is at
+//   3. The timers: seven float fields (ShortTimers) of the game's player parameter object rPlayerParam (its pointer is at
 //      exe+0x5011F58; another mod's pl_param may have set the values, those values are taken as the game's):
 //        +0x1B30 GoDelay        after 0x60B0 ends, before the fade-out of a departure. It must stay above 0: at 0 the
 //                               departure never starts its fade and never ends.
@@ -60,6 +68,16 @@
 //                               Not the quest-start landing (Common 314): its fade-in comes from the quest code.
 //        +0x2044 / +0x2048 / +0x204C  FarGoFadeOut / FarGoHold / FarGoFadeIn: fade-out, hold and fade-in of the far
 //                               variant of the fast-travel departure.
+//      Two more fields have settings of their own (not ShortTimers; they are divided by the speed, never below 0.2 / 0.1):
+//        +0x1434 (FaintSpeed)   fade-out after a faint (2.0 s here). The game reads it only for the master player, and the
+//                               faint action goes on when the fade reports black, however long it takes. The game's own
+//                               wait of 1.0 s BEFORE the fade (+0x1430) is NOT shortened: in that second the faint is
+//                               counted (at the start of the action; by the quest host in multiplayer), and the action
+//                               starts neither the fade nor the way back when that count ends the quest. The black hold
+//                               and the fade-in at the camp (+0x143C / +0x1438) are not changed either; they cover the
+//                               loading of the cart.
+//        +0x3F24 (TentSpeed)    wait between walking into the tent and the game's own 0.5 s fade-out (0.9 s here). When it
+//                               runs out the game tells the tent once that it was entered; nothing else reads the field.
 //      Nothing of them is saved or sent online. The game reads some of them when a travel action starts and the others
 //      later in the action (when the departure delay or the black hold runs out), so a change of Enabled or a write-back
 //      by the watchdog during a travel reaches only the steps of that action that have not started yet. That is
@@ -74,9 +92,10 @@
 //        - only to the object that [exe+0x5011F58] points to at that moment, after checking that its class (the DTI
 //          that its vtable slot 4 returns) is exactly rPlayerParam (DTI exe+0x500B3F8, name "rPlayerParam");
 //        - only when the game's value looks like a time (GO delay: 0 < v < 10; the others: 0 <= v < 10);
-//        - only a value of at least 0.02 that is SHORTER than the game's value (a setting at or above the game's value
+//        - only a value of at least 0.02 (the two above: 0.2 / 0.1) that is SHORTER than the game's value (a setting at or above the game's value
 //          leaves that field alone).
-//      The game's values are remembered when written and written back when Enabled or ShortTimers is false, on unload,
+//      The game's values are remembered when written and written back when Enabled or ShortTimers is false (the two
+//      above: when Enabled is false or their speed is 1; a changed speed starts from the game's value again), on unload,
 //      and after 5 s without OnUpdate (SharpPluginLoader stopped calling the plugin's events), but only where the field
 //      still holds TravelQuick's value; they are written again when OnUpdate runs with both on. If a field changes
 //      under TravelQuick's value (the resource was reloaded in place, or another mod wrote it), the new value is taken
@@ -90,12 +109,27 @@
 //      the timer values and the time the speed was raised; STATS per action; one TIMERS line per write). A few
 //      problem lines (errors, an unreadable config) also go to the SharpPluginLoader log, at most 10 per session.
 //
+//   5. The tent's four fades (TentSpeed; new in 1.1.1). The game starts them with fixed numbers: 0.5 s out and 1 s in on the
+//      way in, 2 s out and 2 s in on the way out, and the tent waits for all but the last of them to end. The fade is the first work of
+//      sFade ([exe+0x500DED0], class checked; work at +0x38): mode +0x1C (1 out, 3 in), time left +0x2C, length in +0x30 /
+//      out +0x34. The picture's darkness is worked out from length and time left, and a fade ends when no time is left. On
+//      the first frame of such a fade both numbers are divided by TentSpeed (length at least 0.1 s), so it runs on from the
+//      same darkness, only faster. Only while the master player's action is Common 615 TENT_IN, 616 TENT or 617
+//      TENT_OUT, and only when the length is exactly the tent's own; each fade is changed once. The game sets both
+//      numbers anew for every fade, so nothing has to be written back.
+//
 // WHAT IT NEVER TOUCHES:
 //   - No other game memory is written: no other rPlayerParam field (in particular not the wingdrake thresholds, the
-//     camera release or the walk start frame), not the action timers, states or fields, not the fades, the camera,
+//     camera release or the walk start frame), not the action timers, states or fields, no other fade than the tent's own four, not the camera,
 //     the wingdrake, quest / GUI / network / save data. Waits on loading, the wingdrake flight (the landing still waits
 //     for the wingdrake's progress) or the network (an SOS join) stay exactly as long as before. The quest-start
 //     landing (Common 314) gets nothing from ShortTimers; only its drop and settle motions are faster.
+//   - A faint: the count of faints, the reward, the insurance skills, the messages to the other players and the quest
+//     failure are all decided by the quest code when the faint starts. None of it reads the motions or the two fields
+//     above, so none of it is skipped or changed, and the game's own steps at the end of the way back run at the end of
+//     the faster one too. Multiplayer: if the host's word that the quest
+//     is over comes later than about 1.4 s (without the mod 3 s) after the faint, the hunter is already on the way back
+//     when it fails. The game handles that as it does when another hunter's faint ends the quest during the ride.
 //   - The wingdrake thresholds must stay untouched: lowering them can make the hunter drop from higher up, and it would
 //     also change other hunters' landings as this PC shows them. If ever, only as a separate opt-in setting, off by
 //     default and tested in game first.
@@ -104,13 +138,15 @@
 //     AnimationLayer.LockSpeed / UnlockSpeed / LockedSpeed, the Speed write-back in 2., the config manager and its log.
 //   - The speed: only the master player's layer; other hunters, the Palico, the wingdrake and monsters are never changed.
 //     The timers in 3. are one global object, so they also shorten (all cosmetic, on this PC only): other hunters'
-//     departures and landings as this PC shows them, NPC landings (black hold), the Farcaster fade-out and the wall
+//     departures, landings and way into a tent as this PC shows them, NPC landings (black hold), the Farcaster fade-out and the wall
 //     fast travel (Common 308) delay and fade-out.
 // Reads use ReadProcessMemory only (a bad address fails instead of crashing the game). Nothing at all is read or
 // changed unless the exe is build 421810 (PE timestamp 0x66D13CB6).
 // Known cosmetic side effects: the wingdrake is not sped up, so the hunter starts the lift-off long before the
 // wingdrake has come close (the short fade then hides it); in the arrival walk at x10 fewer updates fall inside the range
 // that pulls the hunter onto the arrival spot, so the walk can end up to about 1.3 m short of it.
+// After a fast get-up the cart may still be driving away, and after a fast tent exit the game's fade-in is still running
+// (it also is without the plugin when a held stick ends the walk early).
 // Known timing side effect (not cosmetic): with x10 on 0x60B0 and the short GoDelay, the timer that triggers the hub
 // departure (the stage change or the queued departure command) runs out earlier than without the plugin (about 2 s on
 // the author's setup, whose player parameters were already changed by another mod). The quest code's own fade and the
@@ -156,6 +192,12 @@ namespace TravelQuick
         public float LandSpeed { get; set; } = 10f;
         // Animation speed while the arrival walk 0x301C plays. 1 = off, at most 10.
         public float WalkSpeed { get; set; } = 10f;
+        // After a faint: animation speed of the get-up at the camp (0x10A1), and the fade-out before it is shorter by the same
+        // factor. 1 = off, at most 10. Read every frame (the menu may change it).
+        public float FaintSpeed { get; set; } = 5f;
+        // The tent: animation speed while walking out (0x301C); the wait before the fade-out on the way in and the tent's
+        // four fades are shorter by the same factor. 1 = off, at most 10. Read every frame (the menu may change it).
+        public float TentSpeed { get; set; } = 5f;
         // x1 around the lift-off camera event of 0x60B0 (frame ~105.5) until the departure's camera step has moved. false = no guard.
         public bool DepartCameraGuard { get; set; } = true;
         // Safety: at most this many seconds of raised speed within one travel action, then x1 until the action ends.
@@ -178,7 +220,7 @@ namespace TravelQuick
     {
         public string Name => "TravelQuick";
         public string Author => "LoneWolfYamamoto";
-        private const string Ver = "1.0.0";
+        private const string Ver = "1.1.1";
         private const string ConfigVersion = "2";
         private const uint Build421810 = 0x66D13CB6;
         private const long RvaPlayerMgr = 0x500ECA0;
@@ -190,13 +232,15 @@ namespace TravelQuick
         private const float CamEventFrame = 105f;   // 0x60B0 frame of the lift-off camera event (seen at 105.4-105.9)
         private const float SlideMargin = 0.02f;    // 0x60B5 stays x1 this long after the slide time (game time; 0.5 + 0.02 = 0.52 s)
         private const float SlideMin = 0.45f, SlideMax = 0.55f;   // slide time accepted as the game's 0.5 s
+        private const float DefaultFaintSpeed = 5f, DefaultTentSpeed = 5f;
+        private const float FaintTimeFactor = 2.5f; // 0x10A1 is 6.9 s long at x1: MaxSeconds times this (7.5 s) for the faint group
         private const float TimerFloor = 0.02f;     // never write a timer below this (0x1B30 = 0 would hang the departure)
         private const int MaxTimerChanges = 10;     // times a field may change under our value before it is left alone
         private const long WatchdogMs = 5000;       // write the timers back after this long without OnUpdate
 
-        private enum Group { Depart = 0, Land = 1, Walk = 2 }
-        private static readonly string[] GroupName = { "depart", "land", "walk" };
-        private static readonly string[] GroupSetting = { "DepartSpeed", "LandSpeed", "WalkSpeed" };
+        private enum Group { Depart = 0, Land = 1, Walk = 2, Faint = 3, Tent = 4 }
+        private static readonly string[] GroupName = { "depart", "land", "walk", "faint", "tent" };
+        private static readonly string[] GroupSetting = { "DepartSpeed", "LandSpeed", "WalkSpeed", "FaintSpeed", "TentSpeed" };
 
         private sealed class TravelAction
         {
@@ -222,6 +266,8 @@ namespace TravelQuick
             new TravelAction { Set = 1, Id = 319, ActName = "Common::AREA_START_LAND_NEAR_EM", Class = "nHmAction::cActAreaStartLandNearEm",       G = Group.Land,   HasState = true,  SlideTime = 0x78 },
             new TravelAction { Set = 1, Id = 313, ActName = "Common::FIELD_ARRIVE_WALK",       Class = "nHmAction::cActFieldArriveWalk",           G = Group.Walk,   HasState = false },
             new TravelAction { Set = 1, Id = 78,  ActName = "Village::FIELD_ARRIVE_WALK",      Class = "nHmAction::cActFieldArriveWalk",           G = Group.Walk,   HasState = false },
+            new TravelAction { Set = 1, Id = 334, ActName = "Common::RESPAWN_CAT_KART",        Class = "nHmAction::cActRespawnCatKart",            G = Group.Faint,  HasState = true },
+            new TravelAction { Set = 1, Id = 617, ActName = "Common::TENT_OUT",                Class = "nHmAction::cActTentOut",                   G = Group.Tent,   HasState = false },
         };
 
         // the only motions that are sped up, per group
@@ -230,6 +276,8 @@ namespace TravelQuick
             new uint[] { 0x60B0 },           // depart: first motion (its end arms the departure delay timer)
             new uint[] { 0x60B4, 0x60B5 },   // land: drop, settle (the landing ends at the end of 0x60B5)
             new uint[] { 0x301C },           // walk: the arrival walk (the action ends at its end)
+            new uint[] { 0x10A1 },           // faint: off the cart and up (the action ends at its end); not the ride 0x10A0
+            new uint[] { 0x301C },           // tent: walking out (the action ends at its end); not the quest variant 0x314D
         };
 
         private Config _config;
@@ -238,7 +286,16 @@ namespace TravelQuick
         private readonly float[] _speed = { 1f, 1f, 1f };
         private float _maxSeconds = 3f;
 
-        // ---------- safe memory access (reads: ReadProcessMemory; the only writes: the timers, WriteProcessMemory) ----------
+        // the speed of a group now: the three travel speeds are taken at load, the faint and tent speeds are read every time
+        private float SpeedOf(Group g) => g switch
+        {
+            Group.Faint => LiveSpeed(_config.FaintSpeed, DefaultFaintSpeed),
+            Group.Tent => LiveSpeed(_config.TentSpeed, DefaultTentSpeed),
+            _ => _speed[(int)g]
+        };
+        private static float LiveSpeed(float v, float normal) => float.IsFinite(v) ? Math.Clamp(v, MinSpeed, MaxSpeed) : normal;
+
+        // ---------- safe memory access (reads: ReadProcessMemory; the only writes: the timers and the tent's fades, WriteProcessMemory) ----------
         [DllImport("kernel32.dll", SetLastError = false)]
         private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, void* buffer, nint size, out nint done);
         [DllImport("kernel32.dll", SetLastError = false)]
@@ -376,8 +433,11 @@ namespace TravelQuick
             catch { return new PluginData(); }
         }
 
+        public void OnImGuiFreeRender() => EmbeddedModMenu.EmbeddedMenu.Draw();
+
         public void OnLoad()
         {
+            EmbeddedModMenu.EmbeddedMenu.Attach(this);
             try
             {
                 var notes = new List<string>();
@@ -414,7 +474,7 @@ namespace TravelQuick
                 if (_maxSeconds != ms) Write($"MaxSeconds {ms:0.###} is outside 0.5-20, {_maxSeconds:0.###} used");
                 float[] want = { _config.GoDelay, _config.GoFadeOut, _config.LandBlackHold, _config.FadeIn,
                                  _config.FarGoFadeOut, _config.FarGoHold, _config.FarGoFadeIn };
-                for (int i = 0; i < _timers.Length; i++) _timers[i].Want = TimerSetting(want[i], _timers[i]);
+                for (int i = 0; i < want.Length; i++) _timers[i].Want = TimerSetting(want[i], _timers[i]);
 
                 uint stamp = 0;
                 try
@@ -428,10 +488,11 @@ namespace TravelQuick
                 _memOk = stamp == Build421810; // volatile write, last: everything it guards is ready
                 if (_memOk) _watchdog = new System.Threading.Timer(Watchdog, null, 1000, 1000);
                 var tm = new StringBuilder();
-                foreach (var t in _timers) tm.Append($" {t.Off:X}={t.Want:0.###}");
+                foreach (var t in _timers) if (!t.PerSpeed) tm.Append($" {t.Off:X}={t.Want:0.###}");
                 var msg = $"loaded {Ver}: enabled={_config.Enabled}, depart x{_speed[0]:0.##} (Village 75, Common 307/310/316, motion 0x60B0, " +
                           $"camera guard {(_config.DepartCameraGuard ? "on" : "off")}), " +
                           $"land x{_speed[1]:0.##} (Common 309/314/317/319, motions 0x60B4/0x60B5), walk x{_speed[2]:0.##} (Common 313, Village 78, motion 0x301C), " +
+                          $"faint x{SpeedOf(Group.Faint):0.##} (Common 334, motion 0x10A1; rPlayerParam 1434), tent x{SpeedOf(Group.Tent):0.##} (Common 617, motion 0x301C; rPlayerParam 3F24; its fades), " +
                           $"max {_maxSeconds:0.##} s / {MaxLockedFrames} frames raised per action, short timers {(_config.ShortTimers ? "on" : "off")} (rPlayerParam" +
                           $"{tm}, never below {TimerFloor}, never longer than the game's), exe=0x{_exe:X} timestamp=0x{stamp:X8} " +
                           $"({(_memOk ? "421810, on" : "NOT 421810, the plugin does nothing")}), log={(_logPath != null ? "logs\\" + Path.GetFileName(_logPath) : "(off)")}";
@@ -478,6 +539,7 @@ namespace TravelQuick
 
         public void OnUnload()
         {
+            EmbeddedModMenu.EmbeddedMenu.Detach();
             try
             {
                 try { _watchdog?.Dispose(); } catch { }
@@ -602,6 +664,7 @@ namespace TravelQuick
 
         public void OnUpdate(float deltaTime)
         {
+            EmbeddedModMenu.EmbeddedMenu.Update();
             try
             {
                 Interlocked.Increment(ref _frame);
@@ -631,6 +694,8 @@ namespace TravelQuick
                 int cs = I(pl + 0x6274), ci = I(pl + 0x6278);
                 long act = ActionObject(pl, cs, ci);
                 if (cs != _cs || ci != _ci || act != _act) ActionChanged(now, layer, cs, ci, act);
+                try { TentFade(); }
+                catch (Exception e) { if (++_fadeErrors <= 20) Problem($"tent fade error: {e.GetType().Name}: {e.Message}"); }
                 if (_cur == null)
                 {
                     if (_locked) Unlock(layer, now, "not a travel action");
@@ -685,7 +750,7 @@ namespace TravelQuick
             _curSince = now;
             _curFrame0 = _frame;
             _nActions++;
-            float sp = _speed[(int)t.G];
+            float sp = SpeedOf(t.G);
             Write($"START {next} ({cls}; {GroupName[(int)t.G]} x{sp:0.##}{(_config.Enabled ? "" : ", Enabled is false: speed not changed")}; {how}); " +
                   $"timers now:{TimerValues()}");
         }
@@ -760,7 +825,7 @@ namespace TravelQuick
                 // a hold is only for the motion it was taken for: the drop 0x60B4's x10 must not run on into the settle
                 // 0x60B5, which stays at x1 for the slide (a new hold is taken when a raised speed is wanted again)
                 else if (mot != _lockedMot) Unlock(layer, now, $"motion 0x{mot:X} started; a new hold is taken for it");
-                else if (raised > _maxSeconds || raisedFrames > MaxLockedFrames)
+                else if (raised > (t.G == Group.Faint ? _maxSeconds * FaintTimeFactor : _maxSeconds) || raisedFrames > MaxLockedFrames)
                 {
                     _capped = true;
                     Unlock(layer, now, $"safety limit: {raised:0.000} s / {raisedFrames} frames raised in this action");
@@ -789,7 +854,7 @@ namespace TravelQuick
         {
             note = false;
             if (!_config.Enabled) { why = "Enabled is false"; note = true; return 1f; }
-            float speed = _speed[(int)t.G];
+            float speed = SpeedOf(t.G);
             if (speed <= 1f) { why = $"{GroupSetting[(int)t.G]} is 1"; note = true; return 1f; }
             if (I(pl + 0x6270) != 2) { why = "the action is not running yet"; return 1f; }
             if (Array.IndexOf(Motions[(int)t.G], mot) < 0) { why = $"motion 0x{mot:X} is not sped up"; return 1f; }
@@ -805,6 +870,8 @@ namespace TravelQuick
                     return 1f;
                 }
             }
+            // the ride (states 0 and 1) belongs to the cart; only state 2 waits for nothing but the end of the motion
+            if (t.G == Group.Faint && I(act + 0x30) != 2) { why = "still on the cart"; return 1f; }
             if (t.G == Group.Walk)
             {
                 byte variant = B(act + 0x40, 1);
@@ -956,14 +1023,73 @@ namespace TravelQuick
             Write($"  UNLOCK{(_cur != null ? $" at +{now - _curSince:0.000} s" : "")} ({why}): {done}; held {d:0.000} s, {_lockFrames} frames");
         }
 
-        // ---------- ShortTimers: the travel timers in rPlayerParam ----------
+        // ---------- the tent's fades (TentSpeed) ----------
+        private const long RvaFade = 0x500DED0, RvaFadeDti = 0x500DED8;   // sFade* and its DTI
+        private const int FadeMode = 0x38 + 0x1C, FadeLeft = 0x38 + 0x2C; // the first work; length in / out follow the time left
+        private const float FadeFloor = 0.1f;
+        private int _fadeErrors, _fadeSeen;    // _fadeSeen: the mode of the last frame
+        private float _fadeWrote = float.NaN;  // the length written for the fade that is running now
+        private string _fadeNote;
+
+        // the lengths that the game gives the tent's own fades, per action (out: 0.5 going in, 2 coming out; in: 1 and 2)
+        private static bool TentLength(int id, bool fadeOut, float s) => id switch
+        {
+            615 => fadeOut ? s == 0.5f : s == 1f,
+            616 => fadeOut ? s == 2f : s == 1f || s == 2f,
+            617 => !fadeOut && s == 2f,
+            _ => false
+        };
+
+        private void TentFade()
+        {
+            if (_cs != 1 || _ci < 615 || _ci > 617 || _curName != (_ci == 615 ? "Common::TENT_IN" : _ci == 616 ? "Common::TENT" : "Common::TENT_OUT"))
+            {
+                _fadeSeen = 0;
+                _fadeWrote = float.NaN;
+                return;
+            }
+            long f = P(_exe + RvaFade);
+            int mode = f != 0 ? B(f + FadeMode, 0) : 0;
+            if (mode != _fadeSeen) { _fadeSeen = mode; _fadeWrote = float.NaN; }
+            if (mode != 1 && mode != 3) return;
+            bool fadeOut = mode == 1;
+            float left = F(f + FadeLeft), len = F(f + FadeLeft + (fadeOut ? 8 : 4)), other = F(f + FadeLeft + (fadeOut ? 4 : 8)), hold = F(f + FadeLeft + 0xC);
+            if (len == _fadeWrote || !TentLength(_ci, fadeOut, len) || other != 0f || hold != 0f || !(left > 0f && left <= len)) return;
+            float speed = SpeedOf(Group.Tent);
+            if (!_config.Enabled || speed <= 1f) return;
+            float want = Math.Max(FadeFloor, len / speed);
+            if (want >= len) return;
+            long dti = DtiOf(P(f));
+            string why = null;
+            if (dti != _exe + RvaFadeDti || Cstr(Raw(dti + 8), 16) != "sFade") why = "the object is not sFade";
+            else WritableData(f + FadeLeft, 12, out why);
+            if (why != null)
+            {
+                if (why != _fadeNote) { _fadeNote = why; Write($"TENT fade not changed: {why}"); }
+                return;
+            }
+            // time left, length in, length out: written in one go
+            float* v = stackalloc float[3];
+            v[0] = left * (want / len);
+            v[1] = fadeOut ? 0f : want;
+            v[2] = fadeOut ? want : 0f;
+            _fadeWrote = want;
+            bool ok = B(f + FadeMode, 0) == mode && WriteProcessMemory(Self, new IntPtr(f + FadeLeft), v, 12, out var n) && n == 12;
+            Write($"TENT fade-{(fadeOut ? "out" : "in")} {len:0.##} s -> {want:0.###} s in {_curName} (time left {left:0.###} -> {v[0]:0.###}){(ok ? "" : " FAILED")}");
+        }
+
+        // ---------- the timers in rPlayerParam (ShortTimers; the faint and tent timers go with FaintSpeed and TentSpeed) ----------
         private sealed class TimerField
         {
             public int Off;
             public string Name, Setting;
             public bool MustBePositive;       // 0x1B30: the GO only counts it down while it is above 0
             public float Default;
-            public float Want = float.NaN;    // the value to write (from the config, at least TimerFloor)
+            public bool PerSpeed;             // not a ShortTimers field: the game's value divided by the speed of the group G
+            public Group G;
+            public float Floor = TimerFloor;  // PerSpeed: never written below this
+            public float Want = float.NaN;    // the value to write (from the config, at least TimerFloor; PerSpeed: worked out in Apply)
+            public float WroteSpeed;          // PerSpeed: the speed that Wrote was worked out with
             public float Orig = float.NaN;    // the game's value before TravelQuick wrote (NaN = not written now)
             public float Wrote = float.NaN;   // the value TravelQuick wrote (NaN = not written now)
             public int Changes;               // per object: times the field changed under TravelQuick's value
@@ -979,8 +1105,11 @@ namespace TravelQuick
             new TimerField { Off = 0x2044, Name = "far GO fade-out", Setting = "FarGoFadeOut",  Default = 0.15f },
             new TimerField { Off = 0x2048, Name = "far GO hold",     Setting = "FarGoHold",     Default = 0.05f },
             new TimerField { Off = 0x204C, Name = "far GO fade-in",  Setting = "FarGoFadeIn",   Default = 0.3f },
+            // below 0.2 s the picture would just cut to black; the tent wait keeps a few frames of the walk
+            new TimerField { Off = 0x1434, Name = "faint fade-out",  Setting = "FaintSpeed", PerSpeed = true, G = Group.Faint, Floor = 0.2f, MustBePositive = true },
+            new TimerField { Off = 0x3F24, Name = "tent wait",       Setting = "TentSpeed",  PerSpeed = true, G = Group.Tent,  Floor = 0.1f, MustBePositive = true },
         };
-        private const int TimerFirst = 0x1B30, TimerEnd = 0x2050;   // the byte range the writes may touch
+        private const int TimerFirst = 0x1434, TimerEnd = 0x3F28;   // the byte range the writes may touch
         private readonly object _timerLock = new();
         private long _rpp;                                           // the object the values in _timers belong to
         private long _rppSince;                                      // frame (OnUpdate count) when _rpp was set
@@ -990,7 +1119,7 @@ namespace TravelQuick
         private long _lastUpdateMs;
         private System.Threading.Timer _watchdog;
         // objects that were written and then replaced at [exe+0x5011F58]: never written again, remembered in case they come back
-        private readonly Dictionary<long, (float[] orig, float[] wrote)> _stash = new();
+        private readonly Dictionary<long, (float[] orig, float[] wrote, float[] speed)> _stash = new();
 
         private bool AnyWritten()
         {
@@ -1020,20 +1149,27 @@ namespace TravelQuick
             lock (_timerLock)
             {
                 if (_unloaded) return;
-                bool on = _config.Enabled && _config.ShortTimers;
                 long r = P(_exe + RvaParam);
                 if (r != _rpp) PointerChanged(r);
                 if (r == 0) return;
-                if (!on)
+                // fields whose setting was switched off, or whose speed was changed, get the game's value back first
+                bool back = false, any = false;
+                foreach (var t in _timers)
                 {
-                    if (AnyWritten()) Restore(r, _config.Enabled ? "ShortTimers is false" : "Enabled is false");
-                    return;
+                    bool on = On(t);
+                    any |= on;
+                    back |= !float.IsNaN(t.Wrote) && Stale(t, on);
                 }
+                if (back) Restore(r, _config.Enabled ? "a setting was switched off or changed" : "Enabled is false", staleOnly: true);
+                if (!any) return;
                 // a new object is first left alone for SettleFrames, so a resource that is still being filled is not written
                 if (_frame - _rppSince < SettleFrames) return;
                 Apply(r);
             }
         }
+
+        private bool On(TimerField t) => _config.Enabled && (t.PerSpeed ? SpeedOf(t.G) > 1f : _config.ShortTimers);
+        private bool Stale(TimerField t, bool on) => !on || (t.PerSpeed && t.WroteSpeed != SpeedOf(t.G));
 
         private void PointerChanged(long r)
         {
@@ -1042,17 +1178,18 @@ namespace TravelQuick
                 if (_stash.Count >= 8) _stash.Clear();
                 var o = new float[_timers.Length];
                 var w = new float[_timers.Length];
-                for (int i = 0; i < _timers.Length; i++) { o[i] = _timers[i].Orig; w[i] = _timers[i].Wrote; }
-                _stash[_rpp] = (o, w);
+                var s = new float[_timers.Length];
+                for (int i = 0; i < _timers.Length; i++) { o[i] = _timers[i].Orig; w[i] = _timers[i].Wrote; s[i] = _timers[i].WroteSpeed; }
+                _stash[_rpp] = (o, w, s);
                 Write($"TIMERS: [exe+0x5011F58] moved from 0x{_rpp:X} to 0x{r:X} (resource reloaded?); the old object is not written " +
                       "any more (it may be freed), its values are remembered in case it comes back");
             }
             else Write($"TIMERS: rPlayerParam {(r != 0 ? $"at 0x{r:X}" : "gone")}{(_rpp != 0 ? $" (was 0x{_rpp:X})" : "")}");
             foreach (var t in _timers) { t.Orig = float.NaN; t.Wrote = float.NaN; t.Changes = 0; t.HandsOff = false; t.Note = null; }
             _paramNote = null;
-            if (r != 0 && _stash.TryGetValue(r, out var s))
+            if (r != 0 && _stash.TryGetValue(r, out var old))
             {
-                for (int i = 0; i < _timers.Length; i++) { _timers[i].Orig = s.orig[i]; _timers[i].Wrote = s.wrote[i]; }
+                for (int i = 0; i < _timers.Length; i++) { _timers[i].Orig = old.orig[i]; _timers[i].Wrote = old.wrote[i]; _timers[i].WroteSpeed = old.speed[i]; }
                 _stash.Remove(r);
                 Write($"TIMERS: 0x{r:X} was written by TravelQuick before; the game's values remembered for it are used again");
             }
@@ -1065,7 +1202,7 @@ namespace TravelQuick
             List<(TimerField t, float cur)> todo = null;
             foreach (var t in _timers)
             {
-                if (t.HandsOff) continue;
+                if (t.HandsOff || !On(t)) continue;
                 float cur = F(r + t.Off);
                 if (!float.IsNaN(t.Wrote))
                 {
@@ -1084,6 +1221,7 @@ namespace TravelQuick
                 }
                 bool time = !float.IsNaN(cur) && !float.IsInfinity(cur) && cur < 10f && (t.MustBePositive ? cur > 0f : cur >= 0f);
                 if (!time) { TimerNote(t, $"the game's value {cur} does not look like a time ({(t.MustBePositive ? "0 < v < 10" : "0 <= v < 10")}); not written"); continue; }
+                if (t.PerSpeed) t.Want = Math.Max(t.Floor, cur / SpeedOf(t.G));
                 if (t.Want >= cur) { TimerNote(t, $"{t.Setting} {t.Want:0.###} is not shorter than the game's value {cur:0.###}; left as it is"); continue; }
                 (todo ??= new List<(TimerField, float)>()).Add((t, cur));
             }
@@ -1101,6 +1239,7 @@ namespace TravelQuick
                 {
                     t.Orig = cur;
                     t.Wrote = t.Want;
+                    if (t.PerSpeed) t.WroteSpeed = SpeedOf(t.G);
                     t.Note = null;
                     sb.Append($" {t.Off:X} {cur:0.###} -> {t.Want:0.###} [{t.Name}];");
                 }
@@ -1114,13 +1253,14 @@ namespace TravelQuick
         }
 
         // writes the game's values back where the field still holds TravelQuick's value; r must be the current [exe+0x5011F58]
-        private void Restore(long r, string why)
+        // (staleOnly: only the fields whose setting is off or was changed)
+        private void Restore(long r, string why, bool staleOnly = false)
         {
             var back = new List<TimerField>();
             var sb = new StringBuilder();
             foreach (var t in _timers)
             {
-                if (float.IsNaN(t.Wrote)) continue;
+                if (float.IsNaN(t.Wrote) || (staleOnly && !Stale(t, On(t)))) continue;
                 float cur = F(r + t.Off);
                 if (cur == t.Wrote) back.Add(t);
                 else sb.Append($" {t.Off:X} is {cur:0.###} now, not TravelQuick's {t.Wrote:0.###}: left as it is [{t.Name}];");
@@ -1134,7 +1274,8 @@ namespace TravelQuick
                 }
                 else sb.Append($" not written back: {whyNot}");
             }
-            foreach (var t in _timers) { t.Orig = float.NaN; t.Wrote = float.NaN; t.Note = null; }
+            foreach (var t in _timers)
+                if (!staleOnly || Stale(t, On(t))) { t.Orig = float.NaN; t.Wrote = float.NaN; t.Note = null; }
             Write($"TIMERS back to the game's values ({why}):{sb}");
         }
 
