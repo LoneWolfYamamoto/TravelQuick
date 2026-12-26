@@ -1,4 +1,4 @@
-// TravelQuick 1.1.1 (SharpPluginLoader 2.0.0, MHW:IB 15.23 = build 421810).
+// TravelQuick 1.1.2 (SharpPluginLoader 2.0.0, MHW:IB 15.23 = build 421810).
 //
 // Shortens the travel scenes of your own hunter: the hub quest departure, fast travel, the wingdrake landing, the
 // walk-in after arriving, the way back to camp after a faint and the way into and out of the tent.
@@ -36,6 +36,9 @@
 //                     whole motion when a value cannot be read or the slide time is not the game's 0.5 s (0.45-0.55
 //                     accepted). The hold of the drop 0x60B4 is taken off when 0x60B5 starts (a hold is only for the
 //                     motion it was taken for); 0x60B5 starts at x1 anyway.
+//                     Next to a monster (act+0x90 = 1) the game plays 0x60B9 for the drop and 0x1A for the settle, with a
+//                     slide of 1.2 s (new in 1.1.2): the same rule for 0x1A, x1 for 1.22 s (about frame 73 of 238). The end
+//                     of 0x60B9 waits for the wingdrake, so it stays at x1.
 //             walk:   0x301C. The stage-202 variant walk (act+0x40 = 1) has its own fade-in timer (act+0x44): it stays
 //                     at x1 until that timer has run out (act+0x44 < 0, the game then starts the fade-in) and is sped
 //                     up after that. If the motion ended before the timer ran out, that fade-in would never happen.
@@ -220,7 +223,7 @@ namespace TravelQuick
     {
         public string Name => "TravelQuick";
         public string Author => "LoneWolfYamamoto";
-        private const string Ver = "1.1.1";
+        private const string Ver = "1.1.2";
         private const string ConfigVersion = "2";
         private const uint Build421810 = 0x66D13CB6;
         private const long RvaPlayerMgr = 0x500ECA0;
@@ -231,7 +234,8 @@ namespace TravelQuick
         private const int MaxHoldsPerAction = 8;    // third safety: holds (lock after unlock) within one action
         private const float CamEventFrame = 105f;   // 0x60B0 frame of the lift-off camera event (seen at 105.4-105.9)
         private const float SlideMargin = 0.02f;    // 0x60B5 stays x1 this long after the slide time (game time; 0.5 + 0.02 = 0.52 s)
-        private const float SlideMin = 0.45f, SlideMax = 0.55f;   // slide time accepted as the game's 0.5 s
+        private const float SlideUsual = 0.5f, SlideNear = 1.2f, SlideOff = 0.05f;   // the game's slide times (0x60B5, 0x1A) and how far off is accepted
+        private const uint Settle = 0x60B5, SettleNear = 0x1A;     // the last motion of a landing: usually, and next to a monster
         private const float DefaultFaintSpeed = 5f, DefaultTentSpeed = 5f;
         private const float FaintTimeFactor = 2.5f; // 0x10A1 is 6.9 s long at x1: MaxSeconds times this (7.5 s) for the faint group
         private const float TimerFloor = 0.02f;     // never write a timer below this (0x1B30 = 0 would hang the departure)
@@ -274,7 +278,7 @@ namespace TravelQuick
         private static readonly uint[][] Motions =
         {
             new uint[] { 0x60B0 },           // depart: first motion (its end arms the departure delay timer)
-            new uint[] { 0x60B4, 0x60B5 },   // land: drop, settle (the landing ends at the end of 0x60B5)
+            new uint[] { 0x60B4, Settle, SettleNear },   // land: drop, settle (the landing ends at the end of the settle)
             new uint[] { 0x301C },           // walk: the arrival walk (the action ends at its end)
             new uint[] { 0x10A1 },           // faint: off the cart and up (the action ends at its end); not the ride 0x10A0
             new uint[] { 0x301C },           // tent: walking out (the action ends at its end); not the quest variant 0x314D
@@ -491,7 +495,7 @@ namespace TravelQuick
                 foreach (var t in _timers) if (!t.PerSpeed) tm.Append($" {t.Off:X}={t.Want:0.###}");
                 var msg = $"loaded {Ver}: enabled={_config.Enabled}, depart x{_speed[0]:0.##} (Village 75, Common 307/310/316, motion 0x60B0, " +
                           $"camera guard {(_config.DepartCameraGuard ? "on" : "off")}), " +
-                          $"land x{_speed[1]:0.##} (Common 309/314/317/319, motions 0x60B4/0x60B5), walk x{_speed[2]:0.##} (Common 313, Village 78, motion 0x301C), " +
+                          $"land x{_speed[1]:0.##} (Common 309/314/317/319, motions 0x60B4/0x60B5/0x1A), walk x{_speed[2]:0.##} (Common 313, Village 78, motion 0x301C), " +
                           $"faint x{SpeedOf(Group.Faint):0.##} (Common 334, motion 0x10A1; rPlayerParam 1434), tent x{SpeedOf(Group.Tent):0.##} (Common 617, motion 0x301C; rPlayerParam 3F24; its fades), " +
                           $"max {_maxSeconds:0.##} s / {MaxLockedFrames} frames raised per action, short timers {(_config.ShortTimers ? "on" : "off")} (rPlayerParam" +
                           $"{tm}, never below {TimerFloor}, never longer than the game's), exe=0x{_exe:X} timestamp=0x{stamp:X8} " +
@@ -887,7 +891,7 @@ namespace TravelQuick
                     return 1f;
                 }
             }
-            if (t.G == Group.Land && mot == 0x60B5)
+            if (t.G == Group.Land && (mot == Settle || mot == SettleNear))
             {
                 // The settle motion slides the hunter onto the landing point over the slide time of GAME time (state 5),
                 // which the game writes just before it plays 0x60B5. The landing ends at the end of the motion, and an
@@ -897,14 +901,15 @@ namespace TravelQuick
                 // cannot cut the slide, by the motion end or by a cancel at frame ~50).
                 float active = F(act + 0x8, float.NaN);
                 float slide = t.SlideTime != 0 ? F(act + t.SlideTime, float.NaN) : float.NaN;
+                float usual = mot == SettleNear ? SlideNear : SlideUsual;   // next to a monster the slide ends at about frame 73
                 if (float.IsNaN(_b5Start) || float.IsNaN(active))
                 {
                     why = "the landing slide: a value could not be read, x1";
                     return 1f;
                 }
-                if (!(slide >= SlideMin && slide <= SlideMax))
+                if (!(slide >= usual - SlideOff && slide <= usual + SlideOff))
                 {
-                    why = $"the landing slide time (act+0x{t.SlideTime:X}) is not the game's 0.5 s: x1 for this motion";
+                    why = $"the landing slide time (act+0x{t.SlideTime:X}) is not the game's {usual:0.0} s: x1 for this motion";
                     note = true;
                     return 1f;
                 }
@@ -914,11 +919,11 @@ namespace TravelQuick
             return speed;
         }
 
-        private float _b5Start = float.NaN;   // action game time (act+0x8) when 0x60B5 started
+        private float _b5Start = float.NaN;   // action game time (act+0x8) when the settle motion started
 
         private void MotionChanged(double now, uint mot, float fr, float mx)
         {
-            _b5Start = mot == 0x60B5 ? _curActive : float.NaN;   // _curActive was updated from act+0x8 just before this call
+            _b5Start = mot == Settle || mot == SettleNear ? _curActive : float.NaN;   // _curActive was updated from act+0x8 just before this call
             if (_mot != 0xFFFFFFFF && _motions.Count < 16)
                 _motions.Add($"0x{_mot:X} {now - _motSince:0.000} s{(_motTopSpeed > 1f ? $" x{_motTopSpeed:0.##}" : "")} (frame {_motFrame:0.#}/{_motMax:0})");
             Write($"  motion 0x{mot:X} at +{now - _curSince:0.000} s (frame {fr:0.#}/{mx:0})" +

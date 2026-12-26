@@ -1,4 +1,4 @@
-# Travel Quick (TravelQuick) 1.1.1
+# Travel Quick (TravelQuick) 1.1.2
 
 Speeds up your own hunter's motions in the hub departure, fast travel, the wingdrake landing, the walk after arriving, the return to camp after a faint and the tent (adjustable from 1x to 10x), and shortens waits such as the fade to black. No keys are needed.
 
